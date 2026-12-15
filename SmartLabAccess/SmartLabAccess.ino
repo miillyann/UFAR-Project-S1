@@ -4,16 +4,24 @@
 #include <LiquidCrystal_I2C.h>
 #include <Keypad.h>
 
-#define SS_PIN  5
-#define RST_PIN 27
+// --- Pin Definitions ---
+#define SS_PIN     5
+#define RST_PIN    27
+
+#define BUZZER_PIN 16
+#define RGB_RED    17
+#define RGB_GREEN  2
+
+// --- Hardware Behavior Flags ---
+const bool USE_ACTIVE_BUZZER = true;  // true = active buzzer (digitalWrite), false = passive (tone)
+const bool BUZZER_ACTIVE_LOW = true;  // true = LOW sounds buzzer, HIGH silences it (set false if opposite)
+const bool COMMON_ANODE      = false; // Set true if RGB LED common pin goes to 3V3
 
 MFRC522 rfid(SS_PIN, RST_PIN);
 LiquidCrystal_I2C lcd(0x27, 16, 2);
 
 const byte ROWS = 4;
 const byte COLS = 4;
-// On standard 4x4 keypads, the 4th key in row 1 is 'A' or 'S4' depending on silkscreen.
-// Adjust 'A' or 'D' below if your keypad labels S4 at a different position.
 char keys[ROWS][COLS] = {
   {'1', '2', '3', 'A'},
   {'4', '5', '6', 'B'},
@@ -24,55 +32,130 @@ byte rowPins[ROWS] = {13, 12, 14, 26};
 byte colPins[COLS] = {25, 33, 32, 4};
 Keypad keypad = Keypad(makeKeymap(keys), rowPins, colPins, ROWS, COLS);
 
-String authorizedUID = "A1 B2 C3 D4"; // Replace with your card UID
-String defaultPIN    = "1234";
-String enteredPIN    = "";
+// Example UIDs: replace with your own cards (see README)
+const char* authorizedUIDs[] = {
+  "A1 B2 C3 D4",
+  "11 22 33 44"
+};
+const size_t AUTHORIZED_COUNT = sizeof(authorizedUIDs) / sizeof(authorizedUIDs[0]);
 
-bool pinModeActive = false;
-bool isOpen        = false;
-unsigned long openStartTime = 0;
-const unsigned long openDuration = 4000;
+const String defaultPIN = "1234";
+const size_t MAX_PIN_LEN = 4;
+String enteredPIN = "";
+
+bool pinModeActive  = false;
+bool isOpen         = false;
+bool showingNotice  = false;
+bool buzzerBeeping  = false;
+
+unsigned long openStartTime   = 0;
+unsigned long noticeStartTime = 0;
+unsigned long beepStartTime   = 0;
+
+const unsigned long openDuration      = 4000;
+const unsigned long noticeDuration    = 2000;
+const unsigned long errorBeepDuration = 2000;
+
+void setRgbColor(bool redOn, bool greenOn) {
+  uint8_t redLevel   = COMMON_ANODE ? (redOn ? LOW : HIGH)   : (redOn ? HIGH : LOW);
+  uint8_t greenLevel = COMMON_ANODE ? (greenOn ? LOW : HIGH) : (greenOn ? HIGH : LOW);
+  digitalWrite(RGB_RED, redLevel);
+  digitalWrite(RGB_GREEN, greenLevel);
+}
+
+void startErrorBeep() {
+  buzzerBeeping = true;
+  beepStartTime = millis();
+  if (USE_ACTIVE_BUZZER) {
+    digitalWrite(BUZZER_PIN, BUZZER_ACTIVE_LOW ? LOW : HIGH);
+  } else {
+    tone(BUZZER_PIN, 2000, errorBeepDuration);
+  }
+}
+
+void stopBuzzer() {
+  buzzerBeeping = false;
+  if (!USE_ACTIVE_BUZZER) {
+    noTone(BUZZER_PIN);
+  }
+  digitalWrite(BUZZER_PIN, BUZZER_ACTIVE_LOW ? HIGH : LOW);
+}
+
+void printLine(uint8_t row, const char* text) {
+  lcd.setCursor(0, row);
+  char buf[17];
+  snprintf(buf, sizeof(buf), "%-16s", text);
+  lcd.print(buf);
+}
 
 void showDefaultScreen() {
   pinModeActive = false;
+  showingNotice = false;
   enteredPIN = "";
-  lcd.clear();
-  lcd.setCursor(0, 0);
-  lcd.print("Welcome to the");
-  lcd.setCursor(0, 1);
-  lcd.print("Smart Lab :)");
+  setRgbColor(false, false);
+  stopBuzzer();
+  printLine(0, "Welcome to the");
+  printLine(1, "Smart Lab :)");
 }
 
-void showPinPrompt(const char* topLine = "Enter PIN:") {
+void renderPinLine() {
+  char line[17] = "PIN: ";
+  for (size_t i = 0; i < enteredPIN.length() && i < 11; i++) {
+    line[5 + i] = '*';
+    line[6 + i] = '\0';
+  }
+  printLine(1, line);
+}
+
+void showPinPrompt(const char* topLine) {
   pinModeActive = true;
+  showingNotice = false;
   enteredPIN = "";
-  lcd.clear();
-  lcd.setCursor(0, 0);
-  lcd.print(topLine);
-  lcd.setCursor(0, 1);
-  lcd.print("PIN: ");
+  printLine(0, topLine);
+  renderPinLine();
 }
 
 void openDoor() {
   pinModeActive = false;
-  enteredPIN = "";
+  showingNotice = false;
   isOpen = true;
   openStartTime = millis();
-  lcd.clear();
-  lcd.setCursor(0, 0);
-  lcd.print("Open");
+  enteredPIN = "";
+  stopBuzzer();
+  setRgbColor(false, true);
+  printLine(0, "Open");
+  printLine(1, "");
 }
 
-void denyPin() {
-  lcd.clear();
-  lcd.setCursor(0, 0);
-  lcd.print("Wrong ID");
-  delay(1500);
-  showPinPrompt("Enter PIN:");
+void resetPinWithNotice(const char* reason) {
+  enteredPIN = "";
+  pinModeActive = false;
+  showingNotice = true;
+  noticeStartTime = millis();
+  setRgbColor(true, false);
+  startErrorBeep();
+  printLine(0, reason);
+  printLine(1, "Press B to reset");
+}
+
+bool isAuthorizedCard(const String& uid) {
+  for (size_t i = 0; i < AUTHORIZED_COUNT; i++) {
+    if (uid.equalsIgnoreCase(authorizedUIDs[i])) {
+      return true;
+    }
+  }
+  return false;
 }
 
 void setup() {
   Serial.begin(115200);
+
+  pinMode(BUZZER_PIN, OUTPUT);
+  pinMode(RGB_RED, OUTPUT);
+  pinMode(RGB_GREEN, OUTPUT);
+  setRgbColor(false, false);
+  stopBuzzer();
+
   SPI.begin();
   rfid.PCD_Init();
   lcd.init();
@@ -81,32 +164,65 @@ void setup() {
 }
 
 void loop() {
-  if (isOpen && (millis() - openStartTime >= openDuration)) {
+  unsigned long now = millis();
+
+  if (buzzerBeeping && (now - beepStartTime >= errorBeepDuration)) {
+    stopBuzzer();
+  }
+
+  if (isOpen && (now - openStartTime >= openDuration)) {
     isOpen = false;
     showDefaultScreen();
   }
 
+  if (showingNotice && !isOpen && (now - noticeStartTime >= noticeDuration)) {
+    showingNotice = false;
+    setRgbColor(false, false);
+    if (pinModeActive) {
+      showPinPrompt("Enter PIN:");
+    } else {
+      showDefaultScreen();
+    }
+  }
+
   char key = keypad.getKey();
   if (key) {
-    // 'D' represents S4 on standard 4x4 keypads; change to 'A' if S4 is top-right
-    if (key == 'D' && !isOpen) {
+    if (key == 'B' && !isOpen) {
+      enteredPIN = "";
+      pinModeActive = true;
+      showingNotice = false;
+      stopBuzzer();
+      setRgbColor(false, false);
+      showPinPrompt("PIN Cleared");
+      return;
+    }
+
+    if ((key == 'D' || key == 'A') && !isOpen) {
+      stopBuzzer();
+      setRgbColor(false, false);
       showPinPrompt("S4 PIN Entry:");
-    } else if (pinModeActive) {
-      if (key == '#') {
+      return;
+    }
+
+    if (pinModeActive && !isOpen) {
+      if (key == 'C') {
         if (enteredPIN == defaultPIN) {
           openDoor();
         } else {
-          denyPin();
+          resetPinWithNotice("Wrong PIN");
         }
       } else if (key == '*') {
         enteredPIN = "";
-        lcd.setCursor(0, 1);
-        lcd.print("PIN:            ");
-        lcd.setCursor(5, 1);
-      } else if (enteredPIN.length() < 11) {
+        renderPinLine();
+      } else {
         enteredPIN += key;
-        lcd.setCursor(5 + enteredPIN.length() - 1, 1);
-        lcd.print('*');
+        if (enteredPIN.length() > MAX_PIN_LEN) {
+          resetPinWithNotice("PIN > 4 digits");
+        } else if (enteredPIN.length() == MAX_PIN_LEN && enteredPIN != defaultPIN) {
+          resetPinWithNotice("Wrong 4-digit PIN");
+        } else {
+          renderPinLine();
+        }
       }
     }
   }
@@ -121,9 +237,11 @@ void loop() {
     uid.toUpperCase();
     Serial.println("Scanned UID: " + uid);
 
-    if (uid == authorizedUID) {
+    if (isAuthorizedCard(uid)) {
       openDoor();
     } else {
+      setRgbColor(true, false);
+      startErrorBeep();
       showPinPrompt("Card Unknown: ID");
     }
 
